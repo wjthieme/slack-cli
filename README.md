@@ -29,13 +29,15 @@ Log in first (writes **`~/.config/slack-cli/auth.json`**):
 ```bash
 yarn start login
 # or: yarn start login orcacontributors
+# Enterprise Grid (host is <org>.enterprise.slack.com):
+yarn start login org.enterprise
 ```
 
 After Google SSO, the browser may try to open the Slack **desktop app**. Cancel that and paste the redirect URL into the CLI instead. If the app already swallowed the handler, open:
 
 `https://<workspace>.slack.com/ssb/signin_redirect/fallback`
 
-…and paste the sign-in key, or paste your `d` cookie (`xoxd-…`) as a fallback.
+…and paste the sign-in key, or paste your `d` cookie (`xoxd-…`) as a fallback. Keep `%2B`, `%2F`, and `%3D` in the cookie. Enterprise Grid workspaces need the host you signed in on (`org.enterprise`), because that page is where the client token is embedded.
 
 Then run:
 

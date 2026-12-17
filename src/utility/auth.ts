@@ -67,10 +67,11 @@ export function writeCredentials(creds: SlackCredentials): void {
 }
 
 const LOGIN_INSTRUCTIONS = `
-No Slack credentials found. Run:  yarn start login
+No Slack credentials found. Run:  yarn start login [workspace]
 
 After Google SSO, paste the redirect URL / magic token (or use the sign-in key
 fallback / paste your d cookie if the Slack app already captured the redirect).
+Enterprise Grid: yarn start login org.enterprise
 `;
 
 /** Ensures we have credentials on disk. */
@@ -83,9 +84,28 @@ export function ensureLoggedIn(): SlackCredentials {
   return creds;
 }
 
+/**
+ * Cookie value as the browser sends it. Slack's `d` cookie is base64
+ * (`+`, `/`, `=`) stored percent-encoded (`%2B`, `%2F`, `%3D`). A decoded
+ * `+` is treated as a space and the session looks signed out.
+ * Already-encoded values are not double-encoded.
+ */
+export function encodeSlackCookieValue(value: string): string {
+  const trimmed = value.trim();
+  let decoded = trimmed;
+  if (/%[0-9A-Fa-f]{2}/.test(trimmed)) {
+    try {
+      decoded = decodeURIComponent(trimmed);
+    } catch {
+      decoded = trimmed;
+    }
+  }
+  return encodeURIComponent(decoded);
+}
+
 /** Build Cookie header for Slack API requests. */
 export function buildCookieHeader(creds: Pick<SlackCredentials, "cookieD" | "cookieDS">): string {
-  const parts = [`d=${creds.cookieD}`];
-  if (creds.cookieDS) parts.push(`d-s=${creds.cookieDS}`);
+  const parts = [`d=${encodeSlackCookieValue(creds.cookieD)}`];
+  if (creds.cookieDS) parts.push(`d-s=${encodeSlackCookieValue(creds.cookieDS)}`);
   return parts.join("; ");
 }

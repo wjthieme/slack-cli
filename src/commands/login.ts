@@ -6,8 +6,8 @@
  */
 import { exec } from "node:child_process";
 import * as readline from "node:readline";
-import { AUTH_FILE, SLACK_SSB_SIGNIN_URL } from "../utility/config.js";
-import { writeCredentials, type SlackCredentials } from "../utility/auth.js";
+import { AUTH_FILE, normalizeSlackWorkspace, SLACK_SSB_SIGNIN_URL } from "../utility/config.js";
+import { encodeSlackCookieValue, writeCredentials, type SlackCredentials } from "../utility/auth.js";
 import {
   fetchAuthBootstrap,
   redeemMagicTokens,
@@ -16,10 +16,10 @@ import {
 import { debug } from "../utility/debug.js";
 
 const MAGIC_TOKEN_RE = /z-app-T[A-Z0-9]+-\d+-[a-f0-9]{32,}/i;
-const XOXD_RE = /xoxd-[A-Za-z0-9%._-]+/;
+const XOXD_RE = /xoxd-[A-Za-z0-9%+/=._~-]+/;
 
 export async function runLogin(workspaceArg?: string): Promise<void> {
-  const workspace = workspaceArg?.trim().replace(/\.slack\.com$/i, "").replace(/^https?:\/\//i, "");
+  const workspace = normalizeSlackWorkspace(workspaceArg);
   const signinUrl = workspace
     ? `https://${workspace}.slack.com/signin`
     : SLACK_SSB_SIGNIN_URL;
@@ -66,7 +66,7 @@ export async function runLogin(workspaceArg?: string): Promise<void> {
     console.log("Using pasted d cookie…");
   }
 
-  const teams = await fetchAuthBootstrap(cookieD, cookieDS);
+  const teams = await fetchAuthBootstrap(cookieD, cookieDS, workspace ?? preferredDomain);
   debug(
     "auth bootstrap teams:",
     teams.map((t) => `${t.domain}/${t.id}`).join(", ")
@@ -97,25 +97,15 @@ export function parseLoginPaste(
   const trimmed = input.trim();
   if (!trimmed) return null;
 
-  // Raw or URL-encoded xoxd cookie
+  // Raw or URL-encoded xoxd cookie. Keep the wire form (%2B / %2F / %3D).
   const xoxdMatch = trimmed.match(XOXD_RE);
   if (xoxdMatch && !MAGIC_TOKEN_RE.test(trimmed)) {
-    let cookieD = xoxdMatch[0];
-    try {
-      cookieD = decodeURIComponent(cookieD);
-    } catch {
-      /* keep raw */
-    }
-    // Cookie header form: d=xoxd-...
     const fromHeader = trimmed.match(/(?:^|[;\s])d=(xoxd-[^;\s]+)/i);
-    if (fromHeader?.[1]) {
-      try {
-        cookieD = decodeURIComponent(fromHeader[1]);
-      } catch {
-        cookieD = fromHeader[1];
-      }
-    }
-    return { kind: "cookie", cookieD };
+    const raw =
+      fromHeader?.[1] && fromHeader[1].length >= xoxdMatch[0].length
+        ? fromHeader[1]
+        : xoxdMatch[0];
+    return { kind: "cookie", cookieD: encodeSlackCookieValue(raw) };
   }
 
   // slack://TEAM/magic-login/TOKEN or path containing magic-login
@@ -142,7 +132,7 @@ export function parseLoginPaste(
           return { kind: "magic", magicToken: v.match(MAGIC_TOKEN_RE)![0]! };
         }
         if (v && XOXD_RE.test(v)) {
-          return { kind: "cookie", cookieD: decodeURIComponent(v.match(XOXD_RE)![0]!) };
+          return { kind: "cookie", cookieD: encodeSlackCookieValue(v.match(XOXD_RE)![0]!) };
         }
       }
     }
@@ -161,13 +151,7 @@ export function parseLoginPaste(
   }
 
   if (xoxdMatch) {
-    let cookieD = xoxdMatch[0];
-    try {
-      cookieD = decodeURIComponent(cookieD);
-    } catch {
-      /* keep */
-    }
-    return { kind: "cookie", cookieD };
+    return { kind: "cookie", cookieD: encodeSlackCookieValue(xoxdMatch[0]) };
   }
 
   return null;

@@ -24,6 +24,7 @@ Usage: ${process.argv[0]} <command> [options]
 
 Commands:
   login [workspace]   Interactive Google/SSO login (opens browser); paste redirect URL / magic token
+                      Enterprise Grid: pass org.enterprise (the host you signed in on)
   music               Update Slack custom status from Apple Music (every 5s)
 
 Examples:

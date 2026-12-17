@@ -16,6 +16,7 @@
     "build": "tsup src/index.ts --format cjs,esm --dts --sourcemap",
     "start": "tsx src/index.ts",
     "dev": "DEBUG=1 tsx src/index.ts",
+    "test": "node --import tsx --test src/utility/auth.test.ts src/utility/slack-api.test.ts src/commands/login.test.ts",
     "prepublishOnly": "yarn build"
   },
   "devDependencies": {

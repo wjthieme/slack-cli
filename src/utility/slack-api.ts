@@ -1,4 +1,4 @@
-import { SLACK_APP_ORIGIN } from "./config.js";
+import { normalizeSlackWorkspace, SLACK_APP_ORIGIN, SLACK_BROWSER_UA } from "./config.js";
 import { buildCookieHeader, type SlackCredentials } from "./auth.js";
 import { debug } from "./debug.js";
 
@@ -195,108 +195,381 @@ export async function redeemMagicTokens(magicTokens: string[]): Promise<{
   };
 }
 
-/**
- * Bootstrap xoxc token(s) from session cookie via GET app.slack.com/auth.
- */
-export async function fetchAuthBootstrap(cookieD: string, cookieDS?: string): Promise<SlackTeamInfo[]> {
-  const url = new URL(`${SLACK_APP_ORIGIN}/auth`);
-  url.searchParams.set("app", "client");
-  url.searchParams.set("return_to", "/client");
-  url.searchParams.set("teams", "");
-  url.searchParams.set("iframe", "1");
-
-  const cookieParts = [`d=${cookieD}`];
-  if (cookieDS) cookieParts.push(`d-s=${cookieDS}`);
-
-  debug("slack: GET /auth bootstrap");
-  const res = await fetch(url.toString(), {
-    method: "GET",
-    headers: {
-      Accept: "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
-      Cookie: cookieParts.join("; "),
-    },
-  });
-  const html = await res.text();
-  if (!res.ok) {
-    throw new Error(`GET /auth failed (${res.status}): ${html.slice(0, 200)}`);
-  }
-
-  const teams = parseIncomingConfigTeams(html);
-  if (teams.length === 0) {
-    throw new Error(
-      "Could not parse teams/token from app.slack.com/auth. Is the d cookie valid?"
-    );
-  }
-  return teams;
+export interface SlackPageContext {
+  /** Subdomain of the page that was fetched, e.g. `acme` or `acme.enterprise`. */
+  fallbackDomain?: string;
+  pageUrl?: string;
 }
 
-function parseIncomingConfigTeams(html: string): SlackTeamInfo[] {
-  // sessionStorage.incomingConfig = JSON.stringify({...})
-  const m =
-    html.match(/sessionStorage\.incomingConfig\s*=\s*JSON\.stringify\((\{[\s\S]*?\})\)\s*;?/) ??
-    html.match(/incomingConfig\s*=\s*JSON\.stringify\((\{[\s\S]*?\})\)/);
-  if (!m?.[1]) {
-    // Sometimes the JSON is embedded escaped inside a string assignment.
-    const m2 = html.match(/"teams"\s*:\s*\{/);
-    if (!m2) return [];
-    // Fallback: extract each "token":"xoxc-..." near team ids
-    return parseTeamsLoose(html);
+/**
+ * Bootstrap xoxc token(s) from the session cookie.
+ *
+ * Enterprise Grid does not publish the client token on `app.slack.com/auth`.
+ * The workspace host (`https://<org>.enterprise.slack.com/`) embeds `api_token`.
+ * Redirects are followed manually so the `d` cookie is not dropped on the
+ * cross-host hop from `app.slack.com`.
+ */
+export async function fetchAuthBootstrap(
+  cookieD: string,
+  cookieDS?: string,
+  workspace?: string
+): Promise<SlackTeamInfo[]> {
+  const cookieHeader = buildCookieHeader({
+    cookieD,
+    ...(cookieDS ? { cookieDS } : {}),
+  });
+  const subdomain = normalizeSlackWorkspace(workspace);
+
+  const urls: string[] = [];
+  if (subdomain) urls.push(`https://${subdomain}.slack.com/`);
+  const authUrl = new URL(`${SLACK_APP_ORIGIN}/auth`);
+  authUrl.searchParams.set("app", "client");
+  authUrl.searchParams.set("return_to", "/client");
+  authUrl.searchParams.set("teams", "");
+  authUrl.searchParams.set("iframe", "1");
+  urls.push(authUrl.toString());
+  if (!subdomain) urls.push(`${SLACK_APP_ORIGIN}/`);
+
+  const notes: string[] = [];
+  for (const startUrl of urls) {
+    const page = await fetchSlackHtml(startUrl, cookieHeader);
+    const fallbackDomain = slackSubdomainFromUrl(page.finalUrl) ?? subdomain;
+    const ctx: SlackPageContext = { fallbackDomain, pageUrl: page.finalUrl };
+    const teams = parseTeamsFromHtml(page.html, ctx);
+    debug("slack: bootstrap", page.status, safeSlackUrl(page.finalUrl), "teams", teams.length);
+    if (teams.length > 0) return teams;
+
+    const token = firstClientToken(page.html);
+    if (token && fallbackDomain) {
+      const filled = await fillSessionFromAuthTest(
+        { token, domain: fallbackDomain },
+        cookieHeader
+      );
+      if (filled) return [filled];
+    }
+    notes.push(describeBootstrapMiss(page));
   }
+
+  throw new Error(
+    `Could not parse teams/token from Slack. ${notes.join(" ")} ` +
+      "Enterprise Grid needs the host you signed in on, for example `yarn start login org.enterprise`. " +
+      "Paste the d cookie with %2B / %2F / %3D kept, or paste the magic-login URL."
+  );
+}
+
+/** Teams embedded in a Slack workspace or `/auth` HTML document. */
+export function parseTeamsFromHtml(html: string, ctx: SlackPageContext = {}): SlackTeamInfo[] {
+  const fromConfig = parseIncomingConfigTeams(html, ctx);
+  if (fromConfig.length > 0) return fromConfig;
+  const boot = parseBootDataTeam(html, ctx);
+  if (boot) return [boot];
+  return parseTeamsLoose(html, ctx);
+}
+
+interface FetchedSlackPage {
+  status: number;
+  finalUrl: string;
+  html: string;
+}
+
+async function fetchSlackHtml(startUrl: string, cookieHeader: string): Promise<FetchedSlackPage> {
+  let url = startUrl;
+  for (let hop = 0; hop < 8; hop++) {
+    const res = await fetch(url, {
+      method: "GET",
+      redirect: "manual",
+      headers: {
+        Accept: "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
+        Cookie: cookieHeader,
+        "User-Agent": SLACK_BROWSER_UA,
+      },
+    });
+    if (res.status >= 300 && res.status < 400) {
+      const location = res.headers.get("location");
+      if (!location) return { status: res.status, finalUrl: url, html: "" };
+      const next = new URL(location, url);
+      if (!isSlackHost(next.hostname)) {
+        return { status: res.status, finalUrl: next.toString(), html: "" };
+      }
+      url = next.toString();
+      continue;
+    }
+    return { status: res.status, finalUrl: url, html: await res.text() };
+  }
+  return { status: 310, finalUrl: url, html: "" };
+}
+
+function describeBootstrapMiss(page: FetchedSlackPage): string {
+  const host = hostOf(page.finalUrl);
+  if (page.status === 403) {
+    return `${host} returned 403.`;
+  }
+  if (!page.html.includes("xoxc-") && /sign[_ ]?in|\/login/i.test(page.html)) {
+    return `${host} returned a sign-in page, so the d cookie was not accepted.`;
+  }
+  if (page.html.includes("xoxc-")) {
+    return `${host} included a client token but team id, user id, or domain was missing.`;
+  }
+  return `${host} returned HTTP ${page.status} without a client token.`;
+}
+
+async function fillSessionFromAuthTest(
+  partial: { token: string; domain: string },
+  cookieHeader: string
+): Promise<SlackTeamInfo | undefined> {
+  const res = await fetch(`https://${partial.domain}.slack.com/api/auth.test`, {
+    method: "POST",
+    headers: {
+      Accept: "application/json",
+      Cookie: cookieHeader,
+      "Content-Type": "application/x-www-form-urlencoded",
+      Origin: `https://${partial.domain}.slack.com`,
+    },
+    body: new URLSearchParams({ token: partial.token }),
+  });
+  const text = await res.text();
+  let data: {
+    ok?: boolean;
+    error?: string;
+    url?: string;
+    team?: string;
+    team_id?: string;
+    user_id?: string;
+  };
+  try {
+    data = JSON.parse(text) as typeof data;
+  } catch {
+    debug("slack: auth.test non-JSON", res.status);
+    return undefined;
+  }
+  if (!res.ok || !data.ok || !data.team_id || !data.user_id) {
+    debug("slack: auth.test", data.error ?? res.status);
+    return undefined;
+  }
+  const fromUrl = data.url ? slackSubdomainFromUrl(data.url) : undefined;
+  const domain = chooseDomain(fromUrl, partial.domain);
+  if (!domain || !isTeamId(data.team_id) || !isUserId(data.user_id)) return undefined;
+  return {
+    id: data.team_id,
+    domain,
+    token: partial.token,
+    userId: data.user_id,
+    ...(data.team ? { name: data.team } : {}),
+  };
+}
+
+function parseIncomingConfigTeams(html: string, ctx: SlackPageContext): SlackTeamInfo[] {
+  const jsonText = extractIncomingConfigJson(html);
+  if (!jsonText) return [];
 
   let config: { teams?: Record<string, Record<string, unknown>> };
   try {
-    config = JSON.parse(m[1]) as typeof config;
+    config = JSON.parse(jsonText) as typeof config;
   } catch {
-    // The HTML may contain unescaped content; try to evaluate-safe parse by fixing common issues.
-    try {
-      // eslint-disable-next-line no-new-func
-      config = new Function(`return (${m[1]})`)() as typeof config;
-    } catch {
-      return parseTeamsLoose(html);
-    }
+    return [];
   }
 
   const out: SlackTeamInfo[] = [];
   for (const [teamId, team] of Object.entries(config.teams ?? {})) {
-    const token = typeof team.token === "string" ? team.token : "";
-    const domain = typeof team.domain === "string" ? team.domain : "";
-    const userId = typeof team.user_id === "string" ? team.user_id : "";
-    const name = typeof team.name === "string" ? team.name : undefined;
-    if (!token.startsWith("xoxc-") || !domain || !userId) continue;
-    out.push({
-      id: typeof team.id === "string" ? team.id : teamId,
-      domain,
-      token,
-      userId,
-      ...(name ? { name } : {}),
-    });
+    const parsed = teamRecordToInfo(teamId, team, ctx);
+    if (parsed) out.push(parsed);
   }
-  return out.length > 0 ? out : parseTeamsLoose(html);
+  return out;
 }
 
-function parseTeamsLoose(html: string): SlackTeamInfo[] {
+function extractIncomingConfigJson(html: string): string | undefined {
+  const marker = /incomingConfig\s*=\s*JSON\.stringify\(/.exec(html);
+  if (!marker || marker.index == null) return undefined;
+  const start = marker.index + marker[0].length;
+  if (html[start] !== "{") return undefined;
+  const end = matchBrace(html, start);
+  if (end == null) return undefined;
+  return html.slice(start, end + 1);
+}
+
+function matchBrace(text: string, openIndex: number): number | undefined {
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (let i = openIndex; i < text.length; i++) {
+    const c = text[i]!;
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (c === "\\") escaped = true;
+      else if (c === '"') inString = false;
+      continue;
+    }
+    if (c === '"') inString = true;
+    else if (c === "{") depth++;
+    else if (c === "}") {
+      depth--;
+      if (depth === 0) return i;
+    }
+  }
+  return undefined;
+}
+
+function parseBootDataTeam(html: string, ctx: SlackPageContext): SlackTeamInfo | undefined {
+  const normalized = unescapeHtmlQuotes(html);
+  for (const key of ["api_token", "enterprise_api_token"]) {
+    const re = new RegExp(`\\\\?"${key}\\\\?"\\s*:\\s*\\\\?"(xoxc-[A-Za-z0-9-]+)`, "g");
+    let match: RegExpExecArray | null;
+    while ((match = re.exec(normalized))) {
+      const token = match[1]!;
+      const teamUrl = readJsonStringNear(normalized, match.index, "team_url", "teamUrl");
+      const domain = chooseDomain(
+        slackSubdomainFromUrl(teamUrl) ?? readJsonStringNear(normalized, match.index, "domain"),
+        ctx.fallbackDomain
+      );
+      const userId = readJsonStringNear(normalized, match.index, "user_id", "userId");
+      const teamId =
+        readJsonStringNear(normalized, match.index, "team_id", "teamId", "enterprise_id", "enterpriseId") ??
+        teamIdFromUrl(ctx.pageUrl) ??
+        teamIdFromUrl(teamUrl);
+      const name = readJsonStringNear(normalized, match.index, "team_name", "teamName", "enterprise_name");
+      if (!domain || !userId || !isUserId(userId) || !teamId || !isTeamId(teamId)) continue;
+      return {
+        id: teamId,
+        domain,
+        token,
+        userId,
+        ...(name ? { name } : {}),
+      };
+    }
+  }
+  return undefined;
+}
+
+function firstClientToken(html: string): string | undefined {
+  const normalized = unescapeHtmlQuotes(html);
+  for (const key of ["api_token", "enterprise_api_token"]) {
+    const match = normalized.match(
+      new RegExp(`\\\\?"${key}\\\\?"\\s*:\\s*\\\\?"(xoxc-[A-Za-z0-9-]+)`)
+    );
+    if (match?.[1]) return match[1];
+  }
+  return normalized.match(/xoxc-[A-Za-z0-9-]+/)?.[0];
+}
+
+function parseTeamsLoose(html: string, ctx: SlackPageContext): SlackTeamInfo[] {
   const out: SlackTeamInfo[] = [];
-  // Look for team objects with token/domain/user_id
   const teamBlocks = html.matchAll(
-    /"(T[A-Z0-9]+)"\s*:\s*\{([^{}]*(?:\{[^{}]*\}[^{}]*)*)\}/g
+    /"((?:T|E)[A-Z0-9]+)"\s*:\s*\{([^{}]*(?:\{[^{}]*\}[^{}]*)*)\}/g
   );
   for (const match of teamBlocks) {
     const id = match[1]!;
     const body = match[2]!;
     const token = body.match(/"token"\s*:\s*"(xoxc-[^"]+)"/)?.[1];
-    const domain = body.match(/"domain"\s*:\s*"([^"]+)"/)?.[1];
-    const userId = body.match(/"user_id"\s*:\s*"(U[^"]+)"/)?.[1];
+    const domain = chooseDomain(body.match(/"domain"\s*:\s*"([^"]+)"/)?.[1], ctx.fallbackDomain);
+    const userId = body.match(/"user_id"\s*:\s*"([UW][A-Z0-9]+)"/)?.[1];
     const name = body.match(/"name"\s*:\s*"([^"]+)"/)?.[1];
-    if (!token || !domain || !userId) continue;
+    if (!token || !domain || !userId || !isTeamId(id)) continue;
     out.push({ id, domain, token, userId, ...(name ? { name } : {}) });
   }
-  // Deduplicate by id
   const seen = new Set<string>();
-  return out.filter((t) => {
-    if (seen.has(t.id)) return false;
-    seen.add(t.id);
+  return out.filter((team) => {
+    if (seen.has(team.id)) return false;
+    seen.add(team.id);
     return true;
   });
+}
+
+function teamRecordToInfo(
+  teamId: string,
+  team: Record<string, unknown>,
+  ctx: SlackPageContext
+): SlackTeamInfo | undefined {
+  const token = typeof team.token === "string" ? team.token : "";
+  const domain = chooseDomain(typeof team.domain === "string" ? team.domain : "", ctx.fallbackDomain);
+  const userId = typeof team.user_id === "string" ? team.user_id : "";
+  const name = typeof team.name === "string" ? team.name : undefined;
+  const id = typeof team.id === "string" ? team.id : teamId;
+  if (!token.startsWith("xoxc-") || !domain || !isUserId(userId) || !isTeamId(id)) return undefined;
+  return { id, domain, token, userId, ...(name ? { name } : {}) };
+}
+
+function chooseDomain(parsed: string | undefined, fallback: string | undefined): string {
+  const parsedDomain = parsed?.replace(/\.slack\.com$/i, "") || "";
+  if (fallback?.includes(".enterprise")) return fallback;
+  if (parsedDomain.includes(".enterprise")) return parsedDomain;
+  return parsedDomain || fallback || "";
+}
+
+function readJsonStringNear(html: string, index: number, ...keys: string[]): string | undefined {
+  for (const radius of [2500, 12000, 60000]) {
+    const window = html.slice(Math.max(0, index - radius), index + radius);
+    const value = readJsonString(window, ...keys);
+    if (value) return value;
+  }
+  return undefined;
+}
+
+function readJsonString(window: string, ...keys: string[]): string | undefined {
+  for (const key of keys) {
+    const match = window.match(new RegExp(`\\\\?"${key}\\\\?"\\s*:\\s*\\\\?"([^"\\\\]*)`));
+    if (!match?.[1]) continue;
+    try {
+      return JSON.parse(`"${match[1]}"`) as string;
+    } catch {
+      return match[1];
+    }
+  }
+  return undefined;
+}
+
+function unescapeHtmlQuotes(html: string): string {
+  return html.replace(/&quot;/g, '"').replace(/&#34;/g, '"');
+}
+
+function teamIdFromUrl(url: string | undefined): string | undefined {
+  if (!url) return undefined;
+  return url.match(/\/client\/([TE][A-Z0-9]+)/)?.[1];
+}
+
+function slackSubdomainFromUrl(url: string | undefined): string | undefined {
+  if (!url) return undefined;
+  try {
+    return slackSubdomainFromHost(new URL(url).hostname);
+  } catch {
+    return undefined;
+  }
+}
+
+function slackSubdomainFromHost(hostname: string): string | undefined {
+  const host = hostname.toLowerCase().replace(/\.$/, "");
+  if (!host.endsWith(".slack.com")) return undefined;
+  if (host === "app.slack.com" || host === "slack.com") return undefined;
+  return host.slice(0, -".slack.com".length);
+}
+
+function isSlackHost(hostname: string): boolean {
+  const host = hostname.toLowerCase();
+  return host === "slack.com" || host.endsWith(".slack.com");
+}
+
+function isTeamId(id: string): boolean {
+  return /^[TE][A-Z0-9]+$/.test(id);
+}
+
+function isUserId(id: string): boolean {
+  return /^[UW][A-Z0-9]+$/.test(id);
+}
+
+function hostOf(url: string): string {
+  try {
+    return new URL(url).host;
+  } catch {
+    return "slack";
+  }
+}
+
+function safeSlackUrl(url: string): string {
+  try {
+    const parsed = new URL(url);
+    return `${parsed.origin}${parsed.pathname}`;
+  } catch {
+    return "slack";
+  }
 }
 
 function collectSetCookies(res: Response): string[] {
